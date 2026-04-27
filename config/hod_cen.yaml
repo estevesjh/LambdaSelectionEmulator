@@ -1,0 +1,75 @@
+# HOD-cen emulator config.
+# See emulator_project.tex §2 (HOD MOR), §3 (projection), §7 (spec), §8 (integration).
+
+mor: HOD
+centering: cen
+
+# Prior box for phi^HOD = (log10 Mmin, log10 M1, alpha, epsilon, sigma_lambda)
+# Encompasses +-1 sigma of DES Y1 3x2pt posteriors plus safety margin.
+# Fiducial: log10 Mmin=11.4, log10 M1=12.7, alpha=0.86, epsilon=0.28, sigma_lambda=0.18.
+prior:
+  log10_Mmin:    {low: 10.8, high: 12.0}
+  log10_M1:      {low: 12.0, high: 13.4}
+  alpha:         {low: 0.5,  high: 1.2}
+  epsilon:       {low: -0.5, high: 1.0}
+  sigma_lambda:  {low: 0.05, high: 0.40}
+
+# Fixed pivot redshift for the HOD MOR.
+z_pivot: 0.45
+
+# (M, z) grid the emulator outputs on.
+# M in h^-1 Msun, log-spaced; z linear, matching DES Y1 [0.2, 0.65] sample range.
+M_grid:
+  n: 30
+  low: 1.0e13
+  high: 3.162e15   # 10^15.5
+  spacing: log
+
+z_grid:
+  n: 20
+  low: 0.2
+  high: 0.65
+  spacing: linear
+
+# Richness bins (lob edges). Eq. eq:target in the .tex.
+bin_edges: [20.0, 30.0, 45.0, 60.0, .inf]
+
+# Dense (ltrue, z) grid used to precompute B_i(ltrue, z).
+# ltrue spans 0.5..300 (below the bin floor to above the Y3 table max 160).
+# z spans the full Y3 calibration range.
+precompute_grid:
+  ltrue:
+    n: 400
+    low: 0.5
+    high: 300.0
+    spacing: log
+  z:
+    n: 50
+    low: 0.1
+    high: 0.7
+    spacing: linear
+
+# Latin Hypercube sampling.
+sampling:
+  n_train: 20000
+  n_val: 2000
+  seed_train: 0
+  seed_val: 1
+
+# Integrator tolerances (§8 of the .tex).
+integrator:
+  epsrel: 1.0e-5
+  epsabs: 0.0
+  k_sigmas: [1, 3, 6]   # extra break points at <ltrue> +- k*sigma
+  ltrue_upper: 500.0    # hard upper limit for scipy.integrate.quad
+
+# Training.
+train:
+  hidden: 256
+  n_layers: 5
+  activation: silu
+  lr: 3.0e-4
+  weight_decay: 1.0e-5
+  epochs: 200
+  batch_size: 256
+  output_activation: sigmoid   # per-bin (not softmax); see .tex §7 Normalization

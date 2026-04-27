@@ -1,0 +1,1019 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{enumitem}
+
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+
+% Paper-draft macros mirrored here
+\newcommand{\lob}{\lambda^{\rm ob}}
+\newcommand{\ltrue}{\lambda^{\rm true}}
+\newcommand{\lcen}{\lambda^{\rm cen}}
+\newcommand{\lsat}{\lambda^{\rm sat}}
+\newcommand{\zob}{z^{\rm ob}}
+\newcommand{\ztrue}{z^{\rm true}}
+\newcommand{\Msun}{M_{\odot}}
+\newcommand{\hMsun}{h^{-1}\,\Msun}
+
+% Emulator-specific macros
+\newcommand{\Pemu}{\mathcal{P}}
+\newcommand{\phibf}{\boldsymbol{\phi}}
+\newcommand{\Alam}{A_{\lambda}}
+\newcommand{\Blam}{B_{\lambda}}
+\newcommand{\Clam}{C_{\lambda}}
+\newcommand{\Dlam}{D_{\lambda}}
+\newcommand{\Mmin}{M_{\rm min}}
+\newcommand{\fcen}{f_{\rm cen}}
+\newcommand{\fprj}{f^{\rm prj}}
+\newcommand{\Rlam}{R_{\lambda}}
+\newcommand{\Rmis}{R_{\rm mis}}
+\newcommand{\Pmis}{P_{\rm mis}}
+\newcommand{\Pcen}{P_{\rm cen}}
+\newcommand{\todo}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+
+\title{A Richness-Selection Kernel Emulator\\ for DES Cluster Cosmology}
+\author{J.~H.~Esteves}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Design document for a neural-network emulator of the
+richness-selection kernel
+$\Pemu_i(M,z;\phibf)\equiv P(\lob\in\Delta\lambda_i\mid M,z,\phibf)$
+in the DES cluster-abundance likelihood. We support two
+mass--observable relations (log-normal Costanzi~2021 and HOD
+Costanzi~2019/2026); the observational ingredients ---
+projection, centered-richness, mis-centering, and photo-$z$ --- are
+fixed to the DES~Y3 CUDA calibration
+(\texttt{y3\_cluster\_cpp}) plus the Kelly~2023 centering fit.
+Training points in $\phibf$ are drawn by Latin Hypercube Sampling.
+Because the $\lob$ integral is $\phibf$-independent, the inner
+projection factor $B_i(\ltrue,z)$ is pre-computed (closed form for the
+centered kernel; one-shot numerical integration for the mis-centered
+kernel), leaving a single adaptive 1D quadrature over $\ltrue$ per
+sample at $10^{-5}$ tolerance (target $10^{-4}$ on $\Pemu_i$).
+Centered and mis-centered kernels are emulated separately so
+$\fcen$ enters analytically. The next step is implementation:
+build the training-data generator, train the four PyTorch artifacts
+(LN-cen, LN-mis, HOD-cen, HOD-mis), and validate against the
+numerical ground truth.
+\end{abstract}
+
+%====================================================================
+\section{Scope and role in the abundance pipeline}
+%====================================================================
+
+The expected number of optically selected clusters in richness bin $i$
+and observed-redshift bin $j$ is
+\begin{equation}
+\label{eq:Nij}
+\langle N_{ij}\rangle
+= \int dM\, dz\;
+n(M,z)\,\frac{dV}{dz\,d\Omega}(z)\;
+\Pemu_i(M,z;\phibf)\,
+\mathcal{Z}_{j}(z;\phibf_z),
+\end{equation}
+with
+\begin{equation}
+\label{eq:Zj}
+\mathcal{Z}_{j}(z;\phibf_z) \equiv
+\int_{\Delta z_j} d\zob\, P(\zob\mid z, \phibf_z)
+\end{equation}
+(cf.\ DES~Y3 CosmoSIS eqs.~6--10). The emulator replaces the
+expensive, nested $\lambda$-integral that defines $\Pemu_i$; the
+cosmology-dependent pieces (halo mass function $n(M,z)$, volume element
+$dV/(dz\,d\Omega)$) and the photo-$z$-integrated redshift factor
+$\mathcal{Z}_{j}$ stay analytic and are evaluated outside the emulator.
+
+\paragraph{Photo-$z$ integral: DES calibration.}
+For the emulator we inherit the DES~Y3 calibration implemented in
+\texttt{y3\_cluster\_cpp/src/models/int\_zo\_zt\_des\_t.cuh}. The
+cluster photo-$z$ error is assumed Gaussian, so $\mathcal{Z}_j$ is
+analytic:
+\begin{equation}
+\label{eq:Zj_closed}
+\mathcal{Z}_{j}(z) = \frac{1}{2}\!\left[\,
+{\rm erf}\!\left(\frac{z^{\rm ob}_{j,{\rm max}}-z}{\sqrt{2}\,\sigma_z(z)}\right)
+-{\rm erf}\!\left(\frac{z^{\rm ob}_{j,{\rm min}}-z}{\sqrt{2}\,\sigma_z(z)}\right)
+\right],
+\end{equation}
+where $[z^{\rm ob}_{j,{\rm min}},z^{\rm ob}_{j,{\rm max}})\equiv\Delta z_j$
+is the observed-redshift bin and $\sigma_z(z)$ is the DES~Y3
+photometric redshift scatter at true cluster redshift $z$.
+The kernel implementation models $\sigma_z(z)$ as a 10th-order
+polynomial in the pivot variable $u \equiv z-0.4$, clamped to the
+calibration range $z\in[0.15,\,0.70]$ (no extrapolation outside the
+data range):
+\begin{equation}
+\sigma_z(z) = \sum_{k=0}^{10} c_k\,u^{\,k},
+\qquad u = \mathrm{clip}(z,0.15,0.70)-0.4.
+\end{equation}
+The 11 coefficients $\{c_k\}$ are hard-coded in
+\texttt{y3\_cluster\_cpp/src/models/sigma\_photoz\_des.cuh}
+(lines 10--20, evaluated in Horner form) and are read in by
+\texttt{kernels/photoz.py} at import time. The photometric-redshift
+parameters $\phibf_z$ are thus \emph{not} free in the current emulator
+--- they are fixed to the DES~Y3 calibration. If a future iteration
+marginalizes over a photo-$z$ nuisance (e.g.\ a multiplicative scaling
+of $\sigma_z$), $\mathcal{Z}_j$ would be extended analytically
+without touching the richness emulator.
+
+\paragraph{What is emulated.}
+For each $(M,z)$ on a fixed grid and each parameter vector $\phibf$
+describing the MOR, the emulator returns the four richness-bin
+probabilities
+\begin{equation}
+\label{eq:target}
+\Pemu_i(M,z;\phibf) = \int_{\Delta\lambda_i} d\lob
+\int_0^{\infty} d\ltrue\;
+P(\lob \mid \ltrue, z)\,
+P(\ltrue \mid M, z, \phibf),
+\end{equation}
+where the inner density $P(\ltrue\mid M,z,\phibf)$ is the MOR kernel
+(\S\ref{sec:MOR}), and the outer kernel $P(\lob\mid\ltrue,z)$
+decomposes into the projection kernel (\S\ref{sec:projkernel}), the
+centered-richness kernel $P(\lcen\mid\lob)$
+(\S\ref{sec:lcen_kernel}), and the mis-centering model
+(\S\ref{sec:miscent}).
+
+\paragraph{What is \emph{not} emulated.}
+Cosmology-dependent quantities (HMF, volume element, non-linear matter
+correlation function), the photo-$z$ observed-redshift bin factor
+$\mathcal{Z}_j$, projection-kernel parameters $(\fprj,\tau)$, the
+miscentering offset distribution $P_{\rm mis}(R_{\rm mis})$, and any
+lensing-profile or bias-profile observables.
+
+%====================================================================
+\section{Mass--observable relation options}\label{sec:MOR}
+%====================================================================
+
+Both options model the intrinsic (true) richness given halo mass and
+redshift, $P(\ltrue\mid M, z, \phibf)$. The two are supported in
+parallel; downstream code selects between them via a \texttt{mor\_type}
+flag.
+
+%--------------------------------------------------------------------
+\subsection{Option A: log-normal MOR (Costanzi~2021, eq.~2)}
+%--------------------------------------------------------------------
+
+The intrinsic log-richness is drawn from
+\begin{equation}
+\label{eq:LN_mean}
+\langle \ln \ltrue \mid M,z\rangle = \ln\Alam
++ \Blam \ln\!\left( \frac{M}{3\times 10^{14}\,\hMsun} \right)
++ \Clam \ln\!\left( \frac{1+z}{1.45} \right),
+\end{equation}
+with intrinsic scatter $\Dlam$ and a Poisson-like term
+\begin{equation}
+\label{eq:LN_sigma}
+\sigma_{\ln\lambda}^2(M,z) = \Dlam^{\,2}
++ \frac{\langle \lambda(M)\rangle - 1}{\langle\lambda(M)\rangle^2}.
+\end{equation}
+The input vector is
+\begin{equation}
+\phibf^{\rm LN} = \bigl(\Alam,\,\Blam,\,\Clam,\,\Dlam\bigr) \in \mathbb{R}^4.
+\end{equation}
+Prior ranges (Costanzi~2021, Table~III) are reproduced here as the
+default training domain:
+\begin{center}
+\begin{tabular}{lcccc}
+\hline
+Param & $\Alam$ & $\Blam$ & $\Clam$ & $\Dlam$ \\
+Range & $[20,\,120]$ & $[0.4,\,2.0]$ & $[-1,\,2]$ & $[0.01,\,0.7]$ \\
+\hline
+\end{tabular}
+\end{center}
+
+%--------------------------------------------------------------------
+\subsection{Option B: HOD MOR (Costanzi~2019; costanzi\_2026.tex)}
+%--------------------------------------------------------------------
+
+The true richness is split into a central and a satellite contribution,
+$\ltrue = \lcen + \lsat$, with
+\begin{equation}
+\lcen =
+\begin{cases}
+1, & M \geq \Mmin, \\
+0, & \text{otherwise},
+\end{cases}
+\qquad
+\langle \lsat \mid M,z \rangle =
+\left( \frac{M-\Mmin}{M_1 - \Mmin} \right)^{\alpha}
+\left( \frac{1+z}{1+z_\ast} \right)^{\epsilon},
+\end{equation}
+with fixed pivot $z_\ast = 0.45$ (sample mean redshift). The
+distribution $P(\ltrue\mid M,z,\phibf)$ is a convolution of a Poisson
+with a Gaussian of scatter $\sigma_\lambda\,\langle\lsat\mid M,z\rangle$,
+following \texttt{costanzi\_2026.tex} \S``Case study: redMaPPer DES~Y3''.
+The input vector is
+\begin{equation}
+\phibf^{\rm HOD} = \bigl(\Mmin,\,M_1,\,\alpha,\,\epsilon,\,\sigma_\lambda\bigr) \in \mathbb{R}^5.
+\end{equation}
+Fiducial values (from the DES~Y1 3$\times$2pt fit to the cluster counts)
+are $\log_{10}\Mmin = 11.4$, $\log_{10}M_1 = 12.7$, $\alpha = 0.86$,
+$\epsilon = 0.28$, $\sigma_\lambda = 0.18$. Training ranges will be set
+to encompass $\pm 1\sigma$ of the posteriors plus a safety margin; exact
+ranges are deferred to the data-generator spec.
+
+\paragraph{Numerical form of $P(\ltrue\mid M,z,\phibf)$: shifted
+continuous Poisson (Costanzi).}
+The exact Poisson $\otimes$ Gaussian convolution,
+\begin{equation}
+\label{eq:P_ltrue_exact}
+P(\ltrue \mid M,z,\phibf) =
+\sum_{k=0}^{\infty} \mathrm{Pois}(k\mid\mu_{\rm sat})\,
+\mathcal{N}\!\left(\ltrue - \lcen - k;\,0,\,\sigma_\lambda\,\mu_{\rm sat}\right),
+\end{equation}
+with $\mu_{\rm sat}\equiv\langle\lsat\mid M,z\rangle$, is exact but
+expensive to evaluate: the sum runs over $n_k \sim \mu_{\rm sat} +
+n_\sigma\sqrt{\mu_{\rm sat}}$ terms at each $\ltrue$ node, so for
+$\mu_{\rm sat}\!\sim\!100$ (cluster-scale halos) it dominates the
+per-$(M,z,\phibf,i)$ cost. Following M.~Costanzi (private comm.,
+benchmarked against the exact convolution in the supplied
+\texttt{mor\_pois\_gauss} figure), we approximate
+\eqref{eq:P_ltrue_exact} by a \emph{shifted continuous Poisson}:
+\begin{equation}
+\label{eq:P_ltrue_shifted_pois}
+P(\ltrue \mid M,z,\phibf) \simeq
+\exp\!\Bigl[
+-s^{2}
++ (\ltrue + s^{2} - 1)\,\ln s^{2}
+- \ln\Gamma(\ltrue + s^{2})
+\Bigr],
+\qquad s^{2} \equiv \mu_{\rm sat} + (\sigma_\lambda\,\mu_{\rm sat})^{2},
+\end{equation}
+where $\Gamma$ is the Gamma function (so $\ln\Gamma$ is the standard
+\texttt{gammaln} in {\tt scipy.special}). This is the continuous
+analogue of a Poisson whose mean has been shifted by the Gaussian
+variance; it is continuous in $\ltrue$, analytic (no sum), and
+matches the exact convolution \eqref{eq:P_ltrue_exact} to $\lesssim
+10^{-3}$ relative across the full $\mu_{\rm sat}$ range relevant
+for DES (see \texttt{mor\_pois\_gauss.png}). Its first two moments
+agree with the exact kernel:
+\begin{equation}
+\langle\ltrue\rangle = \lcen + \mu_{\rm sat},
+\qquad
+\mathrm{Var}(\ltrue) = \mu_{\rm sat} + (\sigma_\lambda\,\mu_{\rm sat})^{2}.
+\end{equation}
+Empirically, the pointwise agreement between
+\eqref{eq:P_ltrue_shifted_pois} and the exact convolution is only
+$\mathcal{O}(10^{-1})$ relative at $\mu_{\rm sat}\!\sim\!10$, improving
+to $\sim\!3\times 10^{-2}$ at $\mu_{\rm sat}\!\sim\!200$. Figure
+\ref{fig:mor_pois_gauss} understates this because it plots on a
+log-$y$ axis where factor-of-two discrepancies are visually
+indistinguishable. The \emph{integrated} bin-probability error is
+reduced to $\sim\!4\times 10^{-3}$ at $\mu\!\sim\!100$ and
+$\sim\!4\times 10^{-5}$ at $\mu\!\sim\!200$ for the dominant bin, but
+still exceeds our $10^{-4}$ target across the range
+$\mu_{\rm sat}\!\lesssim\!200$ for most bins. \emph{We therefore retain
+the exact convolution \eqref{eq:P_ltrue_exact} as the default
+training kernel} (\texttt{kernels.mor\_hod.P\_ltrue\_given\_Mz},
+\texttt{generator.integrator.\_kernel\_on\_grid\_exact}), and keep
+the continuous form
+(\texttt{\_kernel\_on\_grid\_continuous}) available for
+post-hoc cross-checks. The cost of the exact form is dominated by
+the Poisson sum width $n_k\!\propto\!\sqrt{\mu_{\rm sat}}$ and is
+tolerable for the current LHS size ($\sim 3$\,h total on 6 cores).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.68\textwidth]{mor_pois_gauss.png}
+\caption{Approximations to $P(\ltrue\mid M,z,\phibf)$ at
+$\sigma_{\rm intr}=0.20$ for three representative halo richnesses
+$\mu_{\rm sat}\in\{10,50,150\}$. The \emph{shifted continuous Poisson}
+of Eq.~\eqref{eq:P_ltrue_shifted_pois} (green line) tracks the exact
+Poisson$\otimes$Gaussian convolution (orange filled) to $\lesssim
+10^{-3}$ relative across the full richness range, outperforming the
+skew-normal approximation (red line) at low $\ltrue$. The naive
+Poisson with shifted mean $\lambda = m + (m\sigma_{\rm intr})^{2}$
+(blue filled) is shown for reference. Figure courtesy
+M.~Costanzi.}
+\label{fig:mor_pois_gauss}
+\end{figure}
+
+\paragraph{Shared structure.}
+Both MORs feed \emph{the same} downstream kernel
+$P(\lob\mid\ltrue,z)$, \emph{the same} richness bins, \emph{the same}
+$(M,z)$ grid, and produce \emph{the same} output tensor shape. Only the
+inner $P(\ltrue\mid M,z,\phibf)$ and the input dimension differ.
+
+%====================================================================
+\section{Projection kernel: $P(\lob\mid\ltrue,z)$}\label{sec:projkernel}
+%====================================================================
+
+\paragraph{Ingredients.} Model form, its two parameters, and their
+$(\ltrue,z)$ dependence.
+
+We adopt the delta+exponential form of Costanzi~2026
+(\texttt{costanzi\_2026.tex}~eq.~\texttt{P\_dprj}), which is the
+simplest parametric model for the projection kernel and matches the
+Costanzi~2019 eq.~5 prescription used in the DES~Y1 / Y3 abundance
+pipelines:
+\begin{equation}
+\label{eq:Plob_ltr}
+P(\lob \mid \ltrue, z)
+= (1-\fprj)\,\delta_{\rm D}(\lob-\ltrue)
++ \fprj\,\tau\,e^{-\tau(\lob-\ltrue)}\,\Theta(\lob-\ltrue),
+\end{equation}
+where $\{\fprj(\ltrue,z),\tau(\ltrue,z)\}$ are calibrated from
+Costanzi~2019 (Fig.~2 RND; Fig.~8 with correlated LSS+percolation)
+and rescaled to the assumed cosmology via their eq.~A8.
+
+\paragraph{On the numerical Y3 kernel.}
+The DES~Y3 reference implementation
+(\texttt{y3\_cluster\_cpp/src/models/lc\_lt\_t.hh:55--62}) generalizes
+\eqref{eq:Plob_ltr} by (i)~replacing the delta with a Gaussian
+$\mathcal{N}(\lob;\mu,\sigma)$ of measurement noise (Costanzi~2019
+eq.~6, giving the $\frac{\tau}{2}e^{\ldots}{\rm erfc}(\ldots)$ tail
+after convolution) and (ii)~adding a masking/percolation channel
+controlled by a fifth field $f_{\rm msk}(\ltrue,z)$. This yields a
+four-term kernel with the same two fiducial $(\fprj,\tau)$ tables plus
+$\{\mu,\sigma,f_{\rm msk}\}$. The Y1 path
+(\texttt{lc\_lt\_y1\_t.hh}, tables \texttt{lc\_lt\_fits/DESY1A\_v1.4/})
+shares this functional form but reads the five fields from disk.
+\emph{For the emulator we keep the simpler form \eqref{eq:Plob_ltr}}
+--- using only $(\fprj,\tau)$ --- since the $\{\mu,\sigma,f_{\rm msk}\}$
+refinement is degenerate with the MOR intrinsic scatter and
+percolation terms already marginalized in $\phibf$, and because
+Costanzi~2026 ships only the delta+exponential variant in its
+abundance-only forward model.
+
+These parameters are \emph{not} part of $\phibf$; the emulator freezes
+them to their fiducial tabulated calibration.
+
+\paragraph{Numerical calibration (Y3 CUDA implementation).}
+The operational values of $(\fprj,\tau)$ used downstream are tabulated
+in the DES~Y3 CUDA pipeline
+(\texttt{y3\_cluster\_cpp/lc\_lt\_t.cuh}, \texttt{jack} namespace) on
+a 2D grid of
+$\ltrue \in\{1,3,5,7,9,12,15.56,20,24,26.11,30,36.67,40,47.22,57.78,
+68.33,78.89,89.44,100,120,140,160\}$
+(22 nodes) and
+$z\in\{0.10,\,0.15,\,0.20,\,0.25,\,0.30\}$
+(5 nodes), and bilinearly interpolated at runtime.
+Tables~\ref{tab:proj_fprj}--\ref{tab:proj_tau} reproduce the values
+at a representative subset of $\ltrue$ nodes.
+(The tables for $\{\mu,\sigma,f_{\rm msk}\}$ used by the full
+Costanzi~2019 eq.~6 form are shipped in the same file but are not
+consumed by the simplified kernel \eqref{eq:Plob_ltr}.)
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{l|cccccc}
+\hline
+$\ltrue \to$ & $5$ & $20$ & $40$ & $68.3$ & $100$ & $160$ \\
+\hline
+$z=0.10$ & $0.003$ & $0.887$ & $0.999$ & $0.988$ & $0.970$ & $0.419$ \\
+$z=0.15$ & $0.003$ & $0.954$ & $0.964$ & $0.999$ & $0.999$ & $0.920$ \\
+$z=0.20$ & $0.128$ & $0.888$ & $0.999$ & $0.992$ & $0.981$ & $0.999$ \\
+$z=0.25$ & $0.601$ & $0.966$ & $0.999$ & $0.967$ & $0.978$ & $0.981$ \\
+$z=0.30$ & $0.065$ & $0.988$ & $0.950$ & $0.999$ & $0.999$ & $0.978$ \\
+\hline
+\end{tabular}
+\caption{Projection fraction $\fprj(\ltrue,z)$.}
+\label{tab:proj_fprj}
+\end{table}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{l|cccccc}
+\hline
+$\ltrue \to$ & $5$ & $20$ & $40$ & $68.3$ & $100$ & $160$ \\
+\hline
+$z=0.10$ & $2.90$ & $0.232$ & $0.117$  & $0.068$ & $0.085$ & $0.248$ \\
+$z=0.15$ & $3.99$ & $0.378$ & $0.135$  & $0.089$ & $0.045$ & $0.085$ \\
+$z=0.20$ & $1.24$ & $0.220$ & $0.102$  & $0.062$ & $0.045$ & $0.101$ \\
+$z=0.25$ & $1.10$ & $0.190$ & $0.0965$ & $0.072$ & $0.049$ & $0.021$ \\
+$z=0.30$ & $1.25$ & $0.192$ & $0.0952$ & $0.060$ & $0.042$ & $0.066$ \\
+\hline
+\end{tabular}
+\caption{Exponential slope $\tau(\ltrue,z)$.}
+\label{tab:proj_tau}
+\end{table}
+
+\noindent\emph{Trends.} At fixed $z$, $\tau$ falls with $\ltrue$
+(broader projection tail for richer systems) and $\fprj$ saturates
+near $1$ for $\ltrue\gtrsim 20$, consistent with Costanzi~2019 Fig.~2.
+The emulator data generator reads $(\fprj,\tau)$ directly from
+\texttt{lc\_lt\_t.cuh} and evaluates them by bilinear interpolation in
+\texttt{kernels/projection.py} (\S\ref{sec:impl}).
+
+%====================================================================
+\section{Observed-from-centered richness kernel: $P(\lob\mid\lcen,\Rmis)$}\label{sec:lcen_kernel}
+%====================================================================
+
+\paragraph{Ingredients.} A Gaussian in the ratio $y=\lob/\lcen$ whose
+mean and scatter depend on the scaled offset $x=\Rmis/\Rlam$, with
+four externally calibrated scalars $\{\alpha,a,b,\Rlam\}$.
+
+\paragraph{Direction of conditioning.} We follow the Y3 reference
+implementation
+(\texttt{y3\_cluster\_cpp/src/models/lo\_lc\_t.cuh}, eq.~35 of the
+Y3 CosmoSIS note) and model $P(\lob\mid\lcen,\Rmis)$ --- i.e.\ given
+the centered richness $\lcen$ (the richness that would be measured at
+the true central) and the offset $\Rmis$, the observed richness $\lob$
+(measured at the redMaPPer central) is stochastic. This reverses the
+conditioning of Eq.~\eqref{eq:target_mis} as written; the two forms
+are equivalent up to a Jacobian because both kernels are Gaussian in
+the ratio.
+
+\paragraph{Functional form.}
+\begin{equation}
+\label{eq:Plcen_lob}
+P(\lob \mid \lcen, \Rmis) =
+\frac{1}{\lcen\,\sqrt{2\pi}\,\sigma_y(x)}
+\exp\!\left[
+-\frac{\bigl(\lob/\lcen - \mu_y(x)\bigr)^2}
+      {2\,\sigma_y(x)^{2}}
+\right],
+\qquad x = \Rmis/\Rlam,
+\end{equation}
+with
+\begin{equation}
+\label{eq:lolc_muy_sigy}
+\mu_y(x) = e^{-x^{2}/\alpha^{2}},
+\qquad
+\sigma_y(x) = a\,\arctan(b\,x).
+\end{equation}
+The $1/\lcen$ prefactor is the Jacobian from $y=\lob/\lcen$ to $\lob$
+and enforces $\int_0^{\infty}\!d\lob\,P(\lob\mid\lcen,\Rmis)=1$
+(\texttt{lo\_lc\_t.cuh:28--29}). For well-centered clusters
+($\Rmis\to 0$): $\mu_y\to 1$, $\sigma_y\to 0$, hence
+$P(\lob\mid\lcen,0)=\delta_{\rm D}(\lob-\lcen)$.
+
+\paragraph{Fiducial parameters (DES~Y1/Y3 convention).}
+The four scalars are loaded from the CosmoSIS \texttt{cluster\_abundance}
+section at runtime. Defaults taken from the DES~Y1 values files
+(\texttt{y1\_park/values\_y1.ini}, \texttt{y1\_mock/values.ini}):
+\begin{center}
+\begin{tabular}{lcc}
+\hline
+Parameter & Symbol & Fiducial value \\
+\hline
+\texttt{lo\_lc\_alpha}    & $\alpha$ & $1.66$ \\
+\texttt{lo\_lc\_a}        & $a$      & $0.26$ \\
+\texttt{lo\_lc\_b}        & $b$      & $1.43$ \\
+\texttt{lo\_lc\_R\_lambda}& $\Rlam$  & $1.0\,h^{-1}\,{\rm Mpc}$ \\
+\hline
+\end{tabular}
+\end{center}
+These values are shared between the DES~Y1 baseline, DES~Y1 Park
+selection variant, and the DES~Y1 mock pipeline (identical across
+\texttt{values\_y1.ini}, \texttt{values\_y1\_park.ini},
+\texttt{values.ini}), so we treat them as universal.
+
+\paragraph{Interpretation.}
+- $\alpha$ sets the characteristic scaled offset beyond which the mean
+richness ratio drops from unity toward zero (loss of member galaxies
+at the wrong central).
+- $a$ is the asymptotic scatter as $x\to\infty$
+(since $\arctan\to\pi/2$, $\sigma_y^{\infty} = \pi a/2 \approx 0.41$).
+- $b$ controls how quickly the scatter ramps up at small $x$.
+- $\Rlam$ is the cluster-scale radius $R_\lambda = (\lambda/100)^{0.2}\,h^{-1}\,{\rm Mpc}$
+normalization; set to $1$ in the code because the offset distribution
+$\Pmis(\Rmis)$ already carries the $\Rlam$-scaling.
+
+These four scalars are \emph{externally calibrated} and not part of
+$\phibf$.
+
+%====================================================================
+\section{Mis-centering kernel: $P(\Rmis\mid\lambda,z)$}\label{sec:miscent}
+%====================================================================
+
+\paragraph{Ingredients.} A well-centered fraction $\rho$ and two
+Gamma-distributed offset components with scales $\sigma$ and $\tau$,
+acting on the scaled offset $x = \Rmis/\Rlam$.
+
+We adopt the Kelly~et~al.\ (2023) two-component centering model
+(their Eq.~2), calibrated against X-ray peaks in the joint
+Chandra+XMM DES~Y3 sample:
+\begin{equation}
+\label{eq:Pmis_kelly}
+P(x\mid\rho,\sigma,\tau)
+= \rho\,\Pcen(x\mid\sigma)
++ (1-\rho)\,\Pmis(x\mid\tau),
+\end{equation}
+\begin{equation}
+\label{eq:Pcen_Pmis_gamma}
+\Pcen(x\mid\sigma) = \frac{1}{\sigma}\,\exp(-x/\sigma),
+\qquad
+\Pmis(x\mid\tau)   = \frac{x}{\tau^{2}}\,\exp(-x/\tau),
+\end{equation}
+i.e.\ $\Pcen$ is a Gamma distribution with shape~$1$ and scale~$\sigma$
+and $\Pmis$ is a Gamma distribution with shape~$2$ and scale~$\tau$.
+The scaled offset is $x = \Rmis/\Rlam$ with
+$\Rlam = (\lambda/100)^{0.2}\,h^{-1}\,{\rm Mpc}$.
+
+\paragraph{Best-fit joint-sample values (Kelly~2023, Table~2).}
+$\rho = 0.87 \pm 0.04$,\;
+$\sigma = 0.053 \pm 0.006$,\;
+$\tau = 0.23 \pm 0.05$,\; $N=243$. These are the default fiducial
+values; richness- and redshift-binned variants are given in Kelly~2023
+Tables~4--5 and can be swapped in by the downstream pipeline.
+
+\paragraph{Mapping to $\fcen$.} The centered fraction in
+\eqref{eq:split} is $\fcen \equiv \rho$; the continuous part is
+$\Pmis(x\mid\tau)$ rescaled to $\Rmis$ via $\Rlam$. Like the projection
+kernel, the centering parameters $(\rho,\sigma,\tau)$ are externally
+calibrated and enter analytically rather than via $\phibf$.
+
+%====================================================================
+\section{Combining centered and mis-centered kernels}\label{sec:split_sec}
+%====================================================================
+
+Following the Y3 CosmoSIS notes (eq.~10) and \S\ref{sec:miscent}, the
+offset distribution decomposes as
+\begin{equation}
+\label{eq:offset_decomp}
+P(\Rmis) = \fcen\,\delta(\Rmis)
++ (1-\fcen)\,\Pmis(\Rmis).
+\end{equation}
+This induces a split of the richness-selection kernel:
+\begin{equation}
+\label{eq:split}
+\Pemu_i(M,z;\phibf) =
+\fcen\,\Pemu_i^{\rm cen}(M,z;\phibf)
++ (1-\fcen)\,\Pemu_i^{\rm mis}(M,z;\phibf).
+\end{equation}
+The centered piece reduces to \eqref{eq:target} directly. The
+mis-centered piece marginalizes over the centered richness $\lcen$
+(the richness that \emph{would} be measured at the true central; this
+is the output of the projection kernel \eqref{eq:Plob_ltr} applied to
+$\ltrue$) and the offset $\Rmis$ (\S\ref{sec:miscent}):
+\begin{equation}
+\label{eq:target_mis}
+\begin{aligned}
+\Pemu_i^{\rm mis}(M,z;\phibf) =
+\!\int_{\Delta\lambda_i}\!\! d\lob
+\int\! d\ltrue\, d\lcen\, d\Rmis\;
+&P(\lob\mid\lcen,\Rmis)\,
+P(\lcen\mid\ltrue,z)\\
+&\times \Pmis(\Rmis)\,
+P(\ltrue\mid M,z,\phibf),
+\end{aligned}
+\end{equation}
+where $P(\lcen\mid\ltrue,z)$ reuses the projection-kernel form
+\eqref{eq:Plob_ltr} (with $\lob\!\to\!\lcen$) and
+$P(\lob\mid\lcen,\Rmis)$ is the Gaussian-in-ratio kernel
+\eqref{eq:Plcen_lob}.
+\emph{Design choice.} We emulate $\Pemu^{\rm cen}$ and $\Pemu^{\rm mis}$
+as \emph{separate networks}. The downstream code applies \eqref{eq:split}
+with its own value of $\fcen$, so centering recalibrations do not
+trigger a retrain.
+
+%====================================================================
+\section{Emulator specification}
+%====================================================================
+
+\paragraph{Inputs.}
+\begin{itemize}[leftmargin=*]
+\item $\phibf^{\rm LN} \in \mathbb{R}^4$ (log-normal MOR), or
+\item $\phibf^{\rm HOD} \in \mathbb{R}^5$ (HOD MOR).
+\end{itemize}
+Two independent networks per MOR --- one for the centered kernel, one
+for the mis-centered kernel --- yielding up to four artifacts total
+(LN-cen, LN-mis, HOD-cen, HOD-mis).
+
+\paragraph{Outputs.}
+For each $\phibf$ the network returns a tensor of shape
+\begin{equation}
+\Pemu_{a\,b\,i} \equiv \Pemu_i(M_a, z_b; \phibf),
+\qquad
+\text{shape } (n_M,\, n_z,\, 4),
+\end{equation}
+over the fixed $(M,z)$ grid $\{M_a\}_{a=1}^{n_M}$,
+$\{z_b\}_{b=1}^{n_z}$ (exact edges TBD) and the four richness bins
+\[
+\Delta\lambda_1 = [20,30),\quad
+\Delta\lambda_2 = [30,45),\quad
+\Delta\lambda_3 = [45,60),\quad
+\Delta\lambda_4 = [60,\infty).
+\]
+
+\paragraph{Normalization.} The four bins intentionally do \emph{not}
+span $[0,\infty)$: the region $\lob<20$ is outside the cosmological
+sample. Hence $\sum_i \Pemu_i(M,z;\phibf) \le 1$, with equality only
+in the (unphysical) limit of vanishing support below $\lob=20$. For
+this reason we use \emph{per-bin sigmoid outputs} (or raw logits
+trained against the numerical ground truth) rather than a softmax
+across bins. If an underflow bin $[0,20)$ and/or an explicit overflow
+truncation is added in a future iteration, a softmax would become the
+natural activation.
+
+\paragraph{Training targets.} Ground-truth probabilities are computed
+by numerical integration of \eqref{eq:target} (and
+\eqref{eq:target_mis}) following the strategy of
+\S\ref{sec:integration}.
+
+\paragraph{MOR parameter sampling (Latin Hypercube).}
+Training $\phibf$ points are drawn by \textbf{Latin Hypercube Sampling
+(LHS)} of the MOR prior box defined in \S\ref{sec:MOR}. We use LHS
+(rather than a uniform or factorial grid) to obtain low-discrepancy
+coverage of the $4$--$5$ dimensional MOR parameter space with
+substantially fewer samples than a dense grid, and with uniform
+marginal coverage in each parameter. Concretely: for each MOR variant
+we draw $N_{\rm train}$ points via
+\texttt{scipy.stats.\allowbreak qmc.\allowbreak LatinHypercube},
+rescale each axis to its prior range, and use the resulting $\phibf$
+values as the training set; an independent LHS draw (different seed,
+$\sim 10$--$20\%$ of $N_{\rm train}$) is reserved for validation.
+Only the MOR parameters $\phibf$ are sampled this way --- the externally
+calibrated kernel parameters $(\fprj,\tau,\rho,\sigma,\tau_{\rm mis},
+\mu_\lambda,\sigma_\lambda^{\rm cen})$ are held fixed at their
+fiducial calibration during training.
+
+%====================================================================
+\section{Sample generation: integration plan}\label{sec:integration}
+%====================================================================
+
+Training targets are the four bin probabilities
+$\Pemu_i(M_a,z_b;\phibf_k)$ evaluated on the fixed $(M,z)$ grid for
+each of the $N_{\rm train}$ LHS draws $\phibf_k$. Naively, each target
+requires a nested two-dimensional integral
+\begin{equation*}
+\Pemu_i(M,z;\phibf) =
+\int_{\Delta\lambda_i} d\lob
+\int_0^{\infty} d\ltrue\;
+P(\lob\mid\ltrue,z)\;P(\ltrue\mid M,z,\phibf),
+\end{equation*}
+so the total work naively scales as
+$N_{\rm train}\times n_M\times n_z\times 4\times N_{\lob}\times N_{\ltrue}$.
+We exploit the \emph{factorization} of the integrand and the
+\emph{$\phibf$-independence} of the $\lob$ integral to reduce this
+substantially.
+
+\paragraph{Key observation: the $\lob$ integral is $\phibf$-independent.}
+Because the projection kernel $P(\lob\mid\ltrue,z)$ depends only on
+$(\fprj,\tau)(\ltrue,z)$, the inner integral
+\begin{equation}
+\label{eq:Bi}
+B_i(\ltrue, z) \equiv \int_{\Delta\lambda_i}\!d\lob\;P(\lob\mid\ltrue,z)
+\end{equation}
+can be evaluated \emph{once} on the fixed $(\ltrue,z)$ grid, before
+any MOR draw. The target then reduces to a single 1D quadrature over
+$\ltrue$:
+\begin{equation}
+\label{eq:Pemu_factored}
+\Pemu_i(M,z;\phibf)
+= \int_0^{\infty}\! d\ltrue\; B_i(\ltrue,z)\,P(\ltrue\mid M,z,\phibf).
+\end{equation}
+The same factorization applies to the mis-centered kernel
+\eqref{eq:target_mis}: the three-fold integral over
+$(\lob,\lcen,\Rmis)$ is $\phibf$-independent and can be precomputed
+into a mis-centered analogue
+$B_i^{\rm mis}(\ltrue,z)$.
+
+\paragraph{Closed-form $B_i$ for \eqref{eq:Plob_ltr}.}
+Let $\lambda_i^L,\lambda_i^U$ denote the lower/upper edges of bin
+$\Delta\lambda_i$ and define the Iverson bracket
+$\mathbf{1}_{\Delta\lambda_i}(\ltrue)\equiv 1$ if
+$\lambda_i^L\le\ltrue<\lambda_i^U$, else~$0$. Substituting
+\eqref{eq:Plob_ltr} into \eqref{eq:Bi} and using
+$\Theta(\lob-\ltrue)$ to clip the lower limit gives
+\begin{equation}
+\label{eq:Bi_closed}
+B_i(\ltrue,z) =
+(1-\fprj)\,\mathbf{1}_{\Delta\lambda_i}(\ltrue)
++ \fprj\!\left[\,e^{-\tau\,\max(0,\,\lambda_i^L-\ltrue)}
+             - e^{-\tau\,\max(0,\,\lambda_i^U-\ltrue)}\right].
+\end{equation}
+By construction \eqref{eq:Bi_closed} vanishes when
+$\ltrue\ge\lambda_i^U$ (both exponentials equal $1$, indicator $=0$),
+returns $(1-\fprj)+\fprj[1-e^{-\tau(\lambda_i^U-\ltrue)}]$ when
+$\ltrue\in\Delta\lambda_i$, and collapses to the two-exponential
+difference when $\ltrue<\lambda_i^L$. No numerical $\lob$ quadrature
+is needed for the centered kernel; we use this closed form.
+
+\subsection{Mis-centered $B_i^{\rm mis}$: three nested factors}
+\label{sec:Bi_mis}
+
+In the mis-centered case, $\lob$ is \emph{not} the projection
+output: instead, $\lob$ is measured at the redMaPPer central after
+$\lcen$ (the would-be centered richness, itself the projection output
+given $\ltrue$) is smeared by the miscentering kernel of
+\S\ref{sec:lcen_kernel}. We still pull $P(\ltrue\mid M,z,\phibf)$ out
+and define the $\phibf$-independent three-fold integral
+\begin{equation}
+\label{eq:Bi_mis_def}
+B_i^{\rm mis}(\ltrue,z) \equiv
+\int_{\Delta\lambda_i}\!\!d\lob
+\int_0^{\infty}\!\! d\lcen
+\int_0^{\infty}\!\! d\Rmis\;
+P(\lob\mid\lcen,\Rmis)\,
+P(\lcen\mid\ltrue,z)\,
+\Pmis(\Rmis),
+\end{equation}
+so that
+\begin{equation}
+\label{eq:Pemu_mis_factored}
+\Pemu_i^{\rm mis}(M,z;\phibf)
+= \int_0^{\infty}\!\! d\ltrue\;
+  B_i^{\rm mis}(\ltrue,z)\,
+  P(\ltrue\mid M,z,\phibf).
+\end{equation}
+Equation~\eqref{eq:Pemu_mis_factored} has the same shape as the
+centered case \eqref{eq:Pemu_factored}: a single adaptive 1D
+quadrature over $\ltrue$ per $\phibf$. The entire complexity is
+pushed into the \emph{one-shot} precompute of $B_i^{\rm mis}$, which
+factorizes cleanly into three steps.
+
+\paragraph{Step~1 --- $\lob$ integral (closed form).}
+Because $P(\lob\mid\lcen,\Rmis)$ is Gaussian in $y=\lob/\lcen$
+(Eq.~\eqref{eq:Plcen_lob}), the innermost bin integral is an
+\texttt{erf} difference:
+\begin{equation}
+\label{eq:Ki_closed}
+K_i(\lcen,\Rmis)
+\equiv \int_{\Delta\lambda_i}\!\! d\lob\;P(\lob\mid\lcen,\Rmis)
+= \frac{1}{2}\!\left[
+\mathrm{erf}\!\left(\frac{\lambda_i^U/\lcen - \mu_y(x)}{\sqrt{2}\,\sigma_y(x)}\right)
+-\mathrm{erf}\!\left(\frac{\lambda_i^L/\lcen - \mu_y(x)}{\sqrt{2}\,\sigma_y(x)}\right)
+\right],
+\end{equation}
+with $x=\Rmis/\Rlam$, $\mu_y(x)=e^{-x^2/\alpha^2}$,
+$\sigma_y(x)=a\,\arctan(bx)$. No quadrature over $\lob$ is needed.
+
+\paragraph{Step~2 --- $\Rmis$ integral (1D, $\ltrue$-independent).}
+Marginalize over the miscentering offset:
+\begin{equation}
+\label{eq:Ktilde}
+\tilde{K}_i(\lcen)
+\equiv \int_0^{\infty}\!\! d\Rmis\;\Pmis(\Rmis)\,K_i(\lcen,\Rmis)
+= \int_0^{x_{\max}}\!\! dx\;\frac{x}{\tau_{\rm mis}^{2}}\,e^{-x/\tau_{\rm mis}}\,K_i(\lcen,\,x\,\Rlam),
+\end{equation}
+after the change of variables $x=\Rmis/\Rlam$ and using the Kelly
+shape-2 Gamma \eqref{eq:Pcen_Pmis_gamma}. $\Pmis$ falls off as
+$x\,e^{-x/\tau_{\rm mis}}$, so truncating at
+$x_{\max}=10\,\tau_{\rm mis}$ leaves $<10^{-10}$ support. This is a
+well-conditioned 1D integrand peaking near $x=\tau_{\rm mis}$; a
+fixed Gauss--Laguerre rule with $64$ nodes or
+\texttt{scipy.integrate.quad} at $10^{-6}$ tolerance both converge to
+machine precision. $\tilde{K}_i(\lcen)$ is built \emph{once} on a
+dense $\lcen$ grid and is independent of $\ltrue$ and $z$.
+
+\paragraph{Step~3 --- $\lcen$ integral against the projection kernel.}
+Marginalize over the centered (projection-broadened) richness. Because
+$P(\lcen\mid\ltrue,z)$ is the delta+exponential projection kernel
+\eqref{eq:Plob_ltr} with $\lob\!\to\!\lcen$,
+\begin{equation}
+\label{eq:Bi_mis_closed}
+\begin{aligned}
+B_i^{\rm mis}(\ltrue,z)
+&= \int_0^{\infty}\!\! d\lcen\;P(\lcen\mid\ltrue,z)\,\tilde{K}_i(\lcen)\\
+&= (1-\fprj)\,\tilde{K}_i(\ltrue)
+ + \fprj\,\tau\!\int_{\ltrue}^{\infty}\!\! d\lcen\;
+ e^{-\tau(\lcen-\ltrue)}\,\tilde{K}_i(\lcen),
+\end{aligned}
+\end{equation}
+with $(\fprj,\tau)=(\fprj,\tau)(\ltrue,z)$ from
+Tables~\ref{tab:proj_fprj}--\ref{tab:proj_tau}. The delta term reads
+off $\tilde{K}_i$ at $\lcen=\ltrue$; the exponential-tail term is a
+1D convolution that is smooth in $\lcen$ (both $\tilde{K}_i$ and the
+exponential are bounded and monotonically decaying) and converges
+rapidly, e.g.\ with \texttt{scipy.integrate.quad} at $10^{-6}$ or a
+fixed 128-node Gauss--Legendre rule on
+$[\ltrue,\,\ltrue+10/\tau]$.
+
+\paragraph{Total work.}
+Let $N_{\lcen}$, $N_{\Rmis}$ be the quadrature node counts. Steps 1--2
+are $\mathcal{O}(n_{z}\cdot N_{\lcen}\cdot N_{\Rmis})$ (one evaluation
+of $K_i$ per $(\lcen,\Rmis)$ node per richness bin); Step~3 is
+$\mathcal{O}(n_{\ltrue}\cdot n_{z}\cdot N_{\lcen})$ (one 1D integral
+per $(\ltrue,z)$ node). Concretely, with
+$n_{\ltrue}=200$, $n_{z}=50$, $N_{\lcen}=200$, $N_{\Rmis}=64$, and
+four bins, the full mis-centered precompute is
+$\sim 5\!\times\!10^{8}$ evaluations --- a few CPU-minutes.
+Crucially, the cost is \emph{paid once per centering calibration},
+not once per $\phibf$.
+
+\paragraph{Target precision budget.}
+Each factor carries its own tolerance:
+(i)~Step~1 is closed-form, error is machine-$\epsilon$;
+(ii)~Step~2 at $10^{-6}$;
+(iii)~Step~3 at $10^{-6}$;
+yielding an overall $B_i^{\rm mis}$ precision of $\sim\!10^{-5}$,
+which leaves a factor-$10$ headroom for the
+target $10^{-4}$ on $\Pemu_i^{\rm mis}$ after the outer $\ltrue$
+integral of \eqref{eq:Pemu_mis_factored}.
+
+\paragraph{Edge cases and sanity checks.}
+\begin{itemize}[leftmargin=*]
+\item \emph{No miscentering limit} ($\Rmis\to 0$):
+$K_i(\lcen,0) = \mathbf{1}_{\Delta\lambda_i}(\lcen)$
+($\mu_y\!\to\!1$, $\sigma_y\!\to\!0$, Gaussian $\to$ $\delta_D$),
+so $\tilde{K}_i(\lcen)\to \mathbf{1}_{\Delta\lambda_i}(\lcen)$ in the
+formal $\Pmis\!\to\!\delta_D(\Rmis)$ limit, and
+$B_i^{\rm mis}\to B_i$. We verify this numerically on a separate
+fiducial run with $\Pmis$ replaced by $\delta_D(\Rmis)$; the two
+kernels must agree to machine precision.
+\item \emph{$\lcen\!\to\!0$ divergence.}
+The prefactor $1/\lcen$ in Eq.~\eqref{eq:Plcen_lob} is a Jacobian;
+$K_i(\lcen,\Rmis)$ is a probability over $\lob$ and is bounded by
+$1$, so $\tilde{K}_i$ is well-defined as $\lcen\!\to\!0^+$. We clip
+the $\lcen$ grid at $\lcen_{\min}=0.5$ (far below the sample
+threshold $\lob=20$) and confirm that $B_i^{\rm mis}$ is insensitive
+to $\lcen_{\min}$ at the $10^{-5}$ level.
+\item \emph{Normalization.}
+$\sum_i K_i(\lcen,\Rmis) \le 1$ (lo\_lc kernel is normalized on
+$\lob\in[0,\infty)$; the sample uses only $\lob\ge 20$). Checked at
+fiducial $(\lcen,\Rmis)$ grid points.
+\end{itemize}
+
+\paragraph{Caching layout.}
+The mis-centered precompute writes two arrays to
+\texttt{emulator/data/B\_tables.h5}:
+(i)~$\tilde{K}_i(\lcen)$ on a 1D $\lcen$ grid (shape
+$(n_{\lcen},4)$), so that if the mis-centering calibration
+$(\rho,\sigma,\tau_{\rm mis},\alpha,a,b)$ changes we only rerun
+Steps~1--2; and (ii)~$B_i^{\rm mis}(\ltrue,z)$ on the
+$(\ltrue,z)$ grid (shape $(n_{\ltrue},n_z,4)$), rebuilt from
+$\tilde{K}_i$ whenever the projection tables $(\fprj,\tau)$ change.
+
+\paragraph{Target precision.}
+Ground-truth targets must reach a \emph{relative} precision of
+$10^{-4}$ on each bin probability $\Pemu_i$, uniformly across the
+$(M,z,\phibf)$ grid. This sets the quadrature tolerance on the
+remaining 1D $\ltrue$ integral \eqref{eq:Pemu_factored} and on the
+precomputed $B_i^{\rm mis}$.
+
+\paragraph{Quadrature choice.}
+\begin{itemize}[leftmargin=*]
+\item \textbf{$\ltrue$ integral (per $\phibf$).} We use
+  \texttt{scipy.integrate.quad} (adaptive Gauss--Kronrod 21-pt, QUADPACK)
+  with \texttt{epsrel=1e-5}, \texttt{epsabs=0} and explicit break points
+  at the bin edges $\{20,30,45,60\}$ and at
+  $\ltrue=\langle\ltrue\mid M,z\rangle\pm k\sigma$ for
+  $k\in\{1,3,6\}$ (to handle the log-normal/Poisson-Gaussian peak
+  accurately). \texttt{epsrel=1e-5} at the quadrature level leaves a
+  factor-$10$ headroom for the target $10^{-4}$ bin precision.
+\item \textbf{$B_i^{\rm mis}(\ltrue,z)$ (once; miscentered only).}
+  See \S\ref{sec:Bi_mis} --- the three-fold integral
+  \eqref{eq:Bi_mis_def} factorizes into one closed-form and two 1D
+  quadratures at $10^{-6}$ tolerance.
+\item \textbf{Cross-check.} For a small subset of $(\phibf,M,z)$ we
+  validate the adaptive result against a fixed Gauss--Legendre rule with
+  $N_{\ltrue}=256$ nodes and against a Monte Carlo estimate with
+  $10^{7}$ samples; differences $<10^{-4}$ relative.
+\end{itemize}
+
+\paragraph{Workload accounting.}
+Let $n_M=30$, $n_z=20$, $N_{\rm train}=2\!\times\!10^{4}$, four bins.
+The $\phibf$-dependent work is a single 1D adaptive quadrature per
+$(M,z,\phibf,i)$: $4\cdot n_M\cdot n_z\cdot N_{\rm train}
+= 4.8\!\times\!10^{7}$ calls to \texttt{quad}. Each call is
+$\mathcal{O}(50)$ integrand evaluations at $10^{-5}$ tolerance, giving
+$\sim 2.4\!\times\!10^{9}$ evaluations per MOR variant. With the
+MOR density vectorized over $\ltrue$ at
+$\mathcal{O}(10\mu{\rm s})$ per batch, this is a few CPU-hours per
+MOR variant, trivially parallelizable over the $\phibf$ axis
+(\texttt{joblib}/\texttt{multiprocessing}).
+
+\paragraph{Caching strategy.}
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Pre-stage (runs once per MOR-independent setup).}
+  Evaluate $B_i(\ltrue,z)$ in closed form on a dense $(\ltrue,z)$ grid
+  and cache. For the miscentered case, numerically integrate
+  $B_i^{\rm mis}(\ltrue,z)$ once to $10^{-5}$ relative precision and
+  cache alongside.
+\item \textbf{Main loop (runs once per MOR variant).} For each LHS
+  $\phibf_k$, vectorize over the $(M,z)$ grid; the integrand
+  $B_i(\ltrue,z)\,P(\ltrue\mid M,z,\phibf_k)$ is evaluated by
+  interpolating the cached $B_i$ --- no kernel code runs inside the
+  inner loop.
+\item \textbf{Write-out.} $(\phibf_k,\Pemu_{a,b,i})$ pairs are
+  appended to a single HDF5 file in $(\phibf,M,z,i)$ layout with
+  chunking aligned to the training minibatch.
+\end{enumerate}
+
+\paragraph{Normalization self-check.}
+At fiducial $\phibf$ and a handful of $(M,z)$ points we verify that
+$\int_0^{\infty}\!d\lob\,[\sum_i B_i^{[0,\infty)}(\ltrue,z)]=1$ to
+machine precision (projection kernel is a probability density), and
+that the emulator bin probabilities satisfy
+$\sum_i \Pemu_i \le 1$ with the deficit matching the analytic
+$\lob<20$ tail.
+
+%====================================================================
+\section{Deliverables}
+%====================================================================
+
+\begin{enumerate}[leftmargin=*]
+\item \textbf{Training-data generator.} A Python module that, given
+  \texttt{mor\_type} $\in\{\mathrm{LN},\mathrm{HOD}\}$ and a miscentering
+  flag, samples $\phibf$ from the prior box, evaluates
+  \eqref{eq:target} numerically on the fixed $(M,z)$ grid for all four
+  richness bins, and writes the resulting tensors to disk.
+\item \textbf{PyTorch emulator modules.} Four trained
+  artifacts (LN-cen, LN-mis, HOD-cen, HOD-mis), each mapping $\phibf$
+  to a $(n_M, n_z, 4)$ tensor.
+\item \textbf{Validation notebook.} Compares emulator vs.\ numerical
+  kernel on a held-out $\phibf$ grid at the level of per-bin relative
+  error and integrated abundance in representative
+  $\Delta\lob\times\Delta\zob$ bins.
+\item \textbf{Downstream API specification.} A single Python entry
+  point that takes $\phibf$, \texttt{mor\_type}, and $\fcen$; combines
+  centered and mis-centered tensors via \eqref{eq:split}; and returns
+  the $(n_M, n_z, 4)$ kernel ready to multiply by the analytic
+  HMF/volume/photo-$z$ factors of \eqref{eq:Nij}.
+\end{enumerate}
+
+%====================================================================
+\section{Implementation path}\label{sec:impl}
+%====================================================================
+
+Planned code location and layout (to be created as a new package under
+the project repository):
+
+\begin{center}
+\texttt{Sussex2026/emulator/code/}
+\end{center}
+
+\begin{itemize}[leftmargin=*]
+\item \texttt{emulator/code/kernels/}
+  \begin{itemize}
+  \item \texttt{mor\_lognormal.py} --- log-normal MOR
+    [Eqs.~\eqref{eq:LN_mean}--\eqref{eq:LN_sigma}].
+  \item \texttt{mor\_hod.py} --- HOD MOR (\S\ref{sec:MOR}, Option~B).
+  \item \texttt{projection.py} --- Costanzi~2019 delta+exponential
+    kernel [Eq.~\eqref{eq:Plob_ltr}].
+  \item \texttt{lcen\_kernel.py} --- Zhang~2019 log-normal
+    centered-richness kernel [Eq.~\eqref{eq:Plcen_lob}].
+  \item \texttt{miscentering.py} --- Kelly~2023 two-component Gamma
+    mixture [Eqs.~\eqref{eq:Pmis_kelly}--\eqref{eq:Pcen_Pmis_gamma}]
+    with best-fit $(\rho,\sigma,\tau)$ from \S\ref{sec:miscent}.
+  \end{itemize}
+\item \texttt{emulator/code/generator/}
+  \begin{itemize}
+  \item \texttt{sampling.py} --- Latin Hypercube Sampling of $\phibf$
+    over the prior box (using
+    \texttt{scipy.\allowbreak stats.\allowbreak qmc.\allowbreak LatinHypercube}).
+  \item \texttt{precompute\_B.py} --- one-shot builder of
+    $B_i(\ltrue,z)$ (closed form, \S\ref{sec:integration}) and
+    $B_i^{\rm mis}(\ltrue,z)$ (numerical, $10^{-5}$ tol) on a dense
+    $(\ltrue,z)$ grid; cached to \texttt{emulator/data/B\_tables.h5}.
+  \item \texttt{integrator.py} --- per-$\phibf$ 1D adaptive
+    quadrature of \eqref{eq:Pemu_factored} using
+    \texttt{scipy.integrate.quad}
+    (\texttt{epsrel=1e-5}, \texttt{epsabs=0}), with bin-edge and
+    $\langle\ltrue\rangle\pm k\sigma$ break points.
+  \item \texttt{build\_dataset.py} --- driver that parallelizes the
+    main loop over LHS $\phibf_k$ (\texttt{joblib}) and writes
+    training/validation tensors to \texttt{emulator/data/}\allowbreak
+    \texttt{\{LN,HOD\}\_\{cen,mis\}.h5}.
+  \end{itemize}
+\item \texttt{emulator/code/models/} --- PyTorch networks and training
+  loop; one artifact per (MOR, centering) combination, saved to
+  \texttt{emulator/models/\{LN,HOD\}\_\{cen,mis\}.pt}.
+\item \texttt{emulator/code/api.py} --- single downstream entry point
+  consuming $\phibf$, \texttt{mor\_type}, and $\fcen$; returns the
+  combined $(n_M,n_z,4)$ kernel via \eqref{eq:split}.
+\item \texttt{emulator/notebooks/validation.ipynb} --- emulator vs.\
+  numerical-ground-truth comparison on a held-out LHS draw.
+\end{itemize}
+
+%====================================================================
+\section{Out of scope}
+%====================================================================
+
+\begin{itemize}[leftmargin=*]
+\item Cosmology emulation (HMF, volume element, $\xi_{\rm NL}$).
+\item Variation of the projection-kernel parameters $(\fprj,\tau)$;
+  these are externally calibrated (\S\ref{sec:projkernel}).
+\item Variation of the miscentering parameters $(\rho,\sigma,\tau)$ and
+  of the Zhang~2019 centered-richness kernel; all are externally
+  calibrated (\S\ref{sec:lcen_kernel}--\S\ref{sec:miscent}).
+\item Weak-lensing profile observables ($\langle\Sigma\rangle$,
+  $\langle\Delta\Sigma\rangle$) and the associated selection-bias
+  profile $\mathcal{B}_{\rm sel}(R)$.
+\item Learning $\fcen$ inside the emulator; $\fcen$ enters analytically
+  via \eqref{eq:split}.
+\end{itemize}
+
+%====================================================================
+\section*{References (informal)}
+%====================================================================
+
+\begin{itemize}[leftmargin=*]
+\item \texttt{docs/costanzi\_2026.tex} --- HOD MOR, forward framework,
+  eq.~\texttt{P\_dprj} projection kernel, DES~Y3 case-study
+  parameterization.
+\item \texttt{docs/Costanzi\_2021.pdf} --- log-normal MOR (eq.~2),
+  prior ranges (Table~III), BKG vs.\ PRJ noise models.
+\item \texttt{docs/DES\_Y3\_Cluster\_Observables\_\allowbreak and\_CosmoSIS\_Plans.pdf}
+  --- abundance/likelihood pipeline (eqs.~6--10), centering decomposition
+  (eq.~10), MOR functional forms (\S8, eq.~68).
+\item \texttt{docs/kelly\_2023.pdf} --- DES~Y3 mis-centering calibration,
+  two-component Gamma centering model (Eq.~2, Table~2 best-fit joint
+  values), and the Zhang~2019 richness-bias cross-check (Fig.~3).
+\end{itemize}
+
+\end{document}
